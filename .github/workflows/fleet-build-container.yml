@@ -112,7 +112,7 @@ jobs:
           fi
       - name: Restore nar cache
         id: nar
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: nar-cache
           key: ${{ steps.key.outputs.nar-key }}

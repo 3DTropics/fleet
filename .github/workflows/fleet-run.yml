@@ -490,7 +490,7 @@ jobs:
           bash .fleet-runner/.github/scripts/fleet-executor-prep.sh
       - name: Restore actions/cache (opt-in per entry)
         if: ${{ matrix.cache_key != '' }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ matrix.cache_path }}
           key: ${{ matrix.cache_key }}
