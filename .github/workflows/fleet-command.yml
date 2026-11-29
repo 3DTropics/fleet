@@ -234,7 +234,7 @@ jobs:
     name: "macOS (${{ inputs.repo }})"
     needs: normalize
     if: ${{ needs.normalize.outputs.platform == 'macos' }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: ${{ fromJSON(needs.normalize.outputs.timeout_minutes) }}
     steps:
       - name: Check out the Fleet runner repository
