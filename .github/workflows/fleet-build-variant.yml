@@ -193,7 +193,7 @@ jobs:
             cp -a "restored/nar-$r/." containers/fleet-build/nar-cache/
           done
           echo "merged narinfo count: $(find containers/fleet-build/nar-cache -name '*.narinfo' | wc -l)"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       # Layer cache lives in the USER package (dezren39/fleet-build).
       # Authenticate with GITHUB_TOKEN, exactly as the plain pipeline
       # does: under the org PAT, blobs that already exist in the package
