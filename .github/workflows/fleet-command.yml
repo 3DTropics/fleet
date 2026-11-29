@@ -152,7 +152,7 @@ defaults:
 jobs:
   normalize:
     name: Select execution target
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 1
     outputs:
       platform: ${{ steps.target.outputs.platform }}
