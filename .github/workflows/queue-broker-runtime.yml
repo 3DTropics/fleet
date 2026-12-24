@@ -34,7 +34,7 @@ jobs:
               | select(any(.assets[]; .name=="fleet-x86_64-linux-musl"))
               | [.tag_name,.published_at,(.assets[]|select(.name=="fleet-x86_64-linux-musl")|.digest)]
               | @tsv][:4][]' | grep -E '^[a-zA-Z0-9/._-]+[[:space:]][0-9TZ:-]+[[:space:]](sha256:[0-9a-f]{64})?$' || echo 'No matching release metadata'
-      - name: Inspect queue services without reading credentials or task payloads
+      - name: Inspect runtime and stage the pinned broker candidate without activation
         shell: bash
         run: |
           set -euo pipefail
@@ -55,6 +55,34 @@ jobs:
           if [[ -x "$HOME/.local/bin/fleet" ]] && "$HOME/.local/bin/fleet" queue health >/dev/null 2>&1; then echo native-health=yes; else echo native-health=no; fi
           if [[ -r "/proc/$pid/exe" ]]; then sha256sum "/proc/$pid/exe" | cut -c1-64; fi
           if [[ -d /nix/store ]]; then echo nix=yes; else echo nix=no; fi
+          rev=2dcc18e458e767dd2d9fb311285b5bfab54d6d7c
+          root="$HOME/git/code"
+          out="$HOME/.local/state/fleet/queue-23208-$rev"
+          build=queue-23208-build
+          if [[ -x "$out/bin/fleet" ]]; then
+            echo build=ready
+            sha256sum "$out/bin/fleet" | cut -c1-64
+            if LC_ALL=C grep -aFq 'is not on the design scale' "$out/bin/fleet"; then echo candidate=stale; else echo candidate=current; fi
+          elif systemctl --user is-active --quiet "$build"; then
+            echo build=running
+          elif systemctl --user is-failed --quiet "$build"; then
+            echo build=failed
+            journalctl --user -u "$build" -n 120 --no-pager 2>/dev/null | grep -oE 'error\[E[0-9]{4}\]|No space left on device|failed to build|No such file or directory|unknown option|HTTP error [0-9]{3}|out of memory|cannot find|not found|Permission denied' | sort -u
+          elif [[ -e "$HOME/d1-move/HOLD-BROKER" ]] || ! systemctl --user is-active --quiet "$unit"; then
+            echo build=hold
+          elif [[ ! -x "$HOME/tools/fleet-build-lock" ]] || ! command -v nix >/dev/null; then
+            echo build=tools-missing
+          elif ! git -C "$root" cat-file -e "$rev^{commit}" 2>/dev/null; then
+            echo build=revision-missing
+          elif [[ $(df -Pk /nix | awk 'END {print $4}') -lt 20971520 ]]; then
+            echo build=low-space
+          elif [[ "$(sha256sum "/proc/$pid/exe" | cut -c1-64)" != b53e707c515c1cc118b6d4bd66c816f0a589518b73bba4e0379be9d28df0f711 ]]; then
+            echo build=runtime-changed
+          elif systemd-run --user --unit="$build" --property=RuntimeMaxSec=2700 --property=Nice=10 --setenv=PATH="$PATH" "$HOME/tools/fleet-build-lock" nix build --no-write-lock-file --max-jobs 1 --cores 2 "git+file://$root?rev=$rev&allRefs=1#fleet" -o "$out" >/dev/null 2>&1; then
+            echo build=started
+          else
+            echo build=unavailable
+          fi
           echo queue-probe=end
           SH
           )
@@ -73,5 +101,5 @@ jobs:
             echo "::error::Fleet commander seat check failed ($rc, $reason)"
             exit 1
           }
-          grep -Ex '(queue-probe=(start|end)|[0-9a-f]{64}|(native-health|gateway|managed-start|nix|stale-scale|door-switch|current-link|migration-hold)=(yes|no)|service=(active|inactive|failed|activating|unknown))' <<<"$result"
+          grep -Ex '(queue-probe=(start|end)|candidate=(current|stale)|build=[a-z-]+|error\[E[0-9]{4}\]|No space left on device|failed to build|No such file or directory|unknown option|HTTP error [0-9]{3}|out of memory|cannot find|not found|Permission denied|[0-9a-f]{64}|(native-health|gateway|managed-start|nix|stale-scale|door-switch|current-link|migration-hold)=(yes|no)|service=(active|inactive|failed|activating|unknown))' <<<"$result"
           grep -Fxq 'queue-probe=end' <<<"$result"
