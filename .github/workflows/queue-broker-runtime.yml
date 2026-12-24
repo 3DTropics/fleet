@@ -51,6 +51,8 @@ jobs:
           root="$HOME/git/code"
           out="$HOME/.local/state/fleet/queue-23208-$rev"
           build=queue-23208-build
+          if [[ -d "$HOME/.config/systemd/user/queue-broker.service.d" && -w "$HOME/.config/systemd/user/queue-broker.service.d" ]]; then echo dropins=yes; else echo dropins=no; fi
+          if [[ -L "$HOME/.local/bin/fleet" ]]; then echo fleet-link=yes; else echo fleet-link=no; fi
           if [[ -x "$out/bin/fleet" ]]; then
             echo build=ready
             sha256sum "$out/bin/fleet" | cut -c1-64
@@ -59,6 +61,7 @@ jobs:
             echo build=running
           elif systemctl --user is-failed --quiet "$build"; then
             echo build=failed
+            echo "exit-code=$(systemctl --user show "$build" -p ExecMainStatus --value)"
             journalctl --user -u "$build" -n 120 --no-pager 2>/dev/null | grep -oE 'error\[E[0-9]{4}\]|No space left on device|failed to build|No such file or directory|unknown option|HTTP error [0-9]{3}|out of memory|cannot find|not found|Permission denied' | sort -u
           elif [[ -e "$HOME/d1-move/HOLD-BROKER" ]] || ! systemctl --user is-active --quiet "$unit"; then
             echo build=hold
@@ -79,8 +82,11 @@ jobs:
           if git -C "$root" cat-file -e "$rev:scripts/fleet/queue_state_parity.py" 2>/dev/null; then
             export REFRESH_SQL="SELECT count(*),coalesce(max(unixepoch(created_at)),0),coalesce(sum(unixepoch(created_at)>=unixepoch()-2400),0) FROM events WHERE worker_id='fleet-fetcher' AND kind='snapshot_refresh'"
             git -C "$root" show "$rev:scripts/fleet/queue_state_parity.py" | python3 -I -c '
-          import runpy
-          q = runpy.run_path("/dev/stdin")
+          import runpy, sys, tempfile
+          with tempfile.NamedTemporaryFile(suffix=".py") as source:
+              source.write(sys.stdin.buffer.read())
+              source.flush()
+              q = runpy.run_path(source.name)
           try:
               import os
               sql = os.environ["REFRESH_SQL"]
@@ -120,5 +126,5 @@ jobs:
             echo "::error::Fleet commander seat check failed ($rc, $reason)"
             exit 1
           }
-          grep -Ex '(queue-probe=(start|end)|legacy-events=[0-9]+ latest=[0-9]+ recent=[0-9]+|(comparison|legacy-read)=unavailable|(task_identity|lease_identity|ledger_identity|counts)_[a-z_0-9]+=[0-9]+(,[0-9]+)?|candidate=(current|stale)|build=[a-z-]+|error\[E[0-9]{4}\]|No space left on device|failed to build|No such file or directory|unknown option|HTTP error [0-9]{3}|out of memory|cannot find|not found|Permission denied|[0-9a-f]{64}|(native-health|gateway|managed-start|nix|stale-scale|door-switch|current-link|migration-hold)=(yes|no)|service=(active|inactive|failed|activating|unknown))' <<<"$result"
+          grep -Ex '(queue-probe=(start|end)|legacy-events=[0-9]+ latest=[0-9]+ recent=[0-9]+|(comparison|legacy-read)=unavailable|(task_identity|lease_identity|ledger_identity|counts)_[a-z_0-9]+=[0-9]+(,[0-9]+)?|candidate=(current|stale)|build=[a-z-]+|exit-code=[0-9]+|error\[E[0-9]{4}\]|No space left on device|failed to build|No such file or directory|unknown option|HTTP error [0-9]{3}|out of memory|cannot find|not found|Permission denied|[0-9a-f]{64}|(dropins|fleet-link|native-health|gateway|managed-start|nix|stale-scale|door-switch|current-link|migration-hold)=(yes|no)|service=(active|inactive|failed|activating|unknown))' <<<"$result"
           grep -Fxq 'queue-probe=end' <<<"$result"
