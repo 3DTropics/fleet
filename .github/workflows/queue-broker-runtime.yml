@@ -1,6 +1,5 @@
 name: Queue broker runtime check
 on:
-  workflow_dispatch:
   push:
     branches: [main]
     paths: [.github/workflows/queue-broker-runtime.yml]
@@ -10,7 +9,7 @@ permissions:
 
 jobs:
   seat:
-    if: github.ref == 'refs/heads/main' && github.repository == 'dezren39/fleet'
+    if: github.run_attempt == 1 && github.ref == 'refs/heads/main' && github.repository == 'dezren39/fleet'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     env:
@@ -26,7 +25,7 @@ jobs:
           COMMANDER_MACHINE_BEARER: ${{ secrets.DESKTOP_COMMANDER_MACHINE_BEARER }}
           LAPTOP_TIERS: t1
         run: bash .github/scripts/fleet-tier-provision.sh
-      - name: Check serving binary and validate both priority levels without enqueueing
+      - name: Keep the D1 repair across boots until the managed Fleet package changes
         shell: bash
         run: |
           set -euo pipefail
@@ -77,21 +76,81 @@ jobs:
           active=$(current)
           if [[ "$active" == "$old" ]]; then status stale; exit 1; fi
           if [[ "$active" == "$new" ]]; then status pinned; else status updated; fi
-          if [[ -f "$conf" ]]; then echo runtime=yes; else echo runtime=no; fi
-          if [[ "$(sha256sum "$HOME/.local/bin/fleet" | cut -c1-64)" == "$old" ]]; then echo package=stale; else echo package=changed; fi
-          if [[ -x "$bin" && "$(sha256sum "$bin" | cut -c1-64)" == "$new" ]]; then
-            if ldd "$bin" 2>/dev/null | grep -F 'not found' >/dev/null; then echo libs=missing; else echo libs=resolved; fi
-          fi
-          bin="$HOME/.local/bin/fleet"
-          tmp=$(mktemp -d "$run/queue-23208.XXXXXX")
-          trap 'rm -f "$tmp/base" "$tmp/packet"; rmdir "$tmp"' EXIT
-          printf '%s\n' '{"title":"Priority contract","body":"Validation only","priority":15,"dedupe_key":"repo-health:v1:fix:developing-today/code:issue:23208","payload":{"schema":"repo-task/v1","kind":"small_fix","repo":"developing-today/code","issue":{"number":23208},"problem":"broker priority","priority_reason":"expedite","evidence":["#23208"],"acceptance":["Valid in-range priorities"],"tests":["cargo test"],"context_refs":[],"scope":{"include":["pkgs/fleet"],"exclude":["docs"]},"risk":{"level":"low","flags":[]},"timebox_minutes":45,"max_attempts":4,"dedupe":{"checked_at":"2026-12-24T00:00:00Z","basis":"known incident"}}}' > "$tmp/base"
+          [[ "$active" == "$new" && -f "$conf" ]] || { status changed; exit 1; }
+          managed="$HOME/.local/bin/fleet"
+          base=${bin%/bin/fleet}
+          target="$HOME/.config/systemd/user/$unit.d/90-priority-23208.conf"
+          [[ -L "$managed" && -x "$managed" && "$(sha256sum "$managed" | cut -c1-64)" == "$old" ]] || { status package-changed; exit 1; }
+          [[ "$(sha256sum "$bin" | cut -c1-64)" == "$new" ]] || { status changed; exit 1; }
+          [[ ! -e "$target" && ! -L "$target" ]] || { status exists; exit 1; }
+          systemctl --user show "$unit" -p ExecStart --value | grep -Fq "$bin serve queue-broker" || { status unexpected-unit; exit 1; }
           health || { status unhealthy; exit 1; }
-          echo gateway=yes
-          validate || { status rejected; exit 1; }
-          [[ "$(current)" == "$active" ]] || { status changed; exit 1; }
-          status verified
-          echo priority=accepted
+          exec 9>"$run/queue-23208-deploy.lock"
+          flock -n 9 || { status busy; exit 1; }
+          dir=$(mktemp -d "$base/boot.XXXXXX")
+          applied=0
+          finish() {
+            if (( !applied )); then
+              if [[ "$dir/override" -ef "$target" ]]; then
+                rm -f "$target"
+                systemctl --user daemon-reload
+                status reverted
+              fi
+              rm -f "$dir"/lib-* "$dir/start" "$dir/override"
+              rmdir "$dir"
+            fi
+          }
+          trap finish EXIT
+          trap 'exit 1' INT TERM HUP
+          status dependencies
+          deps=$(ldd "$bin")
+          [[ "$deps" != *"not found"* ]] || { status missing-library; exit 1; }
+          i=0
+          while read -r path; do
+            [[ "$path" == /nix/store/* ]] || continue
+            i=$((i+1))
+            nix-store --realise "$path" --add-root "$dir/lib-$i" >/dev/null 2>&1 || { status root-failed; exit 1; }
+            [[ "$dir/lib-$i" -ef "$path" ]] || { status root-mismatch; exit 1; }
+          done < <(grep -oE '/nix/store/[a-z0-9]{32}-[^/ ]+' <<<"$deps" | sort -u)
+          (( i > 0 )) || { status no-libraries; exit 1; }
+          cat >"$dir/start" <<'START'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "$#:${1:-}" in
+            0:|1:--check) ;;
+            *) exit 2 ;;
+          esac
+          managed="$HOME/.local/bin/fleet"
+          repair="$HOME/.local/state/fleet/queue-23208-5cf23503ba1dceb89f8343dda4eb18110d3b32b8-v2/bin/fleet"
+          selected="$managed"
+          # Only the Dec 16 executable has this digest. Every subsequent
+          # Home Manager upgrade resumes using the package automatically.
+          if [[ "$(sha256sum "$managed" | cut -c1-64)" == b53e707c515c1cc118b6d4bd66c816f0a589518b73bba4e0379be9d28df0f711 ]]; then
+            if [[ -x "$repair" && "$(sha256sum "$repair" | cut -c1-64)" == 76bc74cbc2bc6e0259e4cde375e3d332a53ffa2b2979f12978946cca6f928a42 ]] && "$repair" serve queue-broker --help >/dev/null 2>&1; then
+              selected="$repair"
+            else
+              echo 'Priority repair unavailable, using the managed package' >&2
+            fi
+          fi
+          case "$#:${1:-}" in
+            0:) exec "$selected" serve queue-broker ;;
+            1:--check) sha256sum "$selected" | cut -c1-64 ;;
+            *) exit 2 ;;
+          esac
+          START
+          chmod 700 "$dir/start"
+          [[ "$("$dir/start" --check)" == "$new" ]] || { status selection-failed; exit 1; }
+          status selected
+          printf '[Service]\nExecStart=\nExecStart=%s/start\n' "$dir" > "$dir/override"
+          [[ ! -e "$hold" && "$(current)" == "$active" ]] || { status changed; exit 1; }
+          ln -T "$dir/override" "$target"
+          systemctl --user daemon-reload
+          systemctl --user show "$unit" -p ExecStart --value | grep -Fq "$dir/start" || { status precedence; exit 1; }
+          [[ "$(current)" == "$active" && ! -e "$hold" ]] || { status changed; exit 1; }
+          health 9>&- || { status unhealthy; exit 1; }
+          applied=1
+          status persistent
+          echo boot=verified
           OPERATION
           rc=$?
           echo queue-rc=$rc
@@ -113,7 +172,7 @@ jobs:
             echo "::error::Fleet commander seat check failed ($rc, $reason)"
             exit 1
           }
-          grep -Ex '(queue-probe=(start|end)|queue-rc=[0-9]+|rollout=[a-z-]+|priority=accepted|validated=(15|60)|runtime=(yes|no)|package=(changed|stale)|gateway=yes|libs=(missing|resolved))' <<<"$result"
+          grep -Ex '(queue-probe=(start|end)|queue-rc=[0-9]+|rollout=[a-z-]+|boot=verified)' <<<"$result"
           grep -Fxq 'queue-probe=end' <<<"$result"
           grep -Fxq 'queue-rc=0' <<<"$result"
-          grep -Exq 'priority=accepted' <<<"$result"
+          grep -Exq 'boot=verified' <<<"$result"
